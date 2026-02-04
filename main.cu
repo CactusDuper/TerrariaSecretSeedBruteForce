@@ -1,3 +1,4 @@
+#include <array>
 #include <cuda_runtime.h>
 #include <device_launch_parameters.h>
 #include <chrono>
@@ -19,14 +20,15 @@
 }
 
 static constexpr int threadsPerBlock = 8;
-static constexpr int maxCheckLength = 64;
+static constexpr int maxCheckLength = 40;
+static constexpr int numTargets = 2;
 static constexpr int batchSize = 1 << 13; // TWEAK BASED ON GPU
+const size_t processChunkSize = 64 * 1024 * 1024; // 64MB chunk
 
-#define SBOX_ACC(base, idx) (base[((idx)) * threadsPerBlock + threadIdx.x])
+#define SBOX_ACC(base, idx) (base[(idx) * threadsPerBlock + threadIdx.x])
 
-__constant__ uint8_t cSalt[16] = { 
-    0x7D, 0x3D, 0x89, 0x41, 0x0C, 0xCD, 0x30, 0x99, 
-    0x76, 0x35, 0x1A, 0x0C, 0x6E, 0x8F, 0x51, 0x8C 
+__constant__ uint32_t cSalt32[4] = { 
+    0x7D3D8941u, 0x0CCD3099u, 0x76351A0Cu, 0x6E8F518Cu
 };
 
 __constant__ uint32_t cCipherInit[6] = { 
@@ -39,9 +41,7 @@ __constant__ uint32_t cPOrig[18] = {
     2450970073u, 2306472731u
 };
 
-__constant__ uint32_t cSOrig[1024];
-
-const uint32_t hSOrig[1024] = {
+__constant__ uint32_t cSOrig[1024] = {
     3509652390u, 2564797868u, 805139163u, 3491422135u, 3101798381u, 1780907670u, 3128725573u, 4046225305u, 614570311u, 3012652279u,
     134345442u, 2240740374u, 1667834072u, 1901547113u, 2757295779u, 4103290238u, 227898511u, 1921955416u, 1904987480u, 2182433518u,
     2069144605u, 3260701109u, 2620446009u, 720527379u, 3318853667u, 677414384u, 3393288472u, 3101374703u, 2390351024u, 1614419982u,
@@ -147,15 +147,20 @@ const uint32_t hSOrig[1024] = {
     3075367218u, 3463963227u, 1469046755u, 985887462u
 };
 
-__device__ __forceinline__ uint32_t StreamToWord(const uint8_t* __restrict__ data, int len, int& offset) {
-    uint32_t num = 0;
-    #pragma unroll
-    for (int i = 0; i < 4; i++) {
-        num = (num << 8) | (uint32_t)(data[offset]);
-        offset++;
-        if (offset == len) offset = 0;
+__constant__ uint32_t cTargets[6 * numTargets];
+
+// TBH not sure if faster
+__device__ __forceinline__ void ResetSBox(uint32_t* __restrict__ sShared) {
+    const uint4* vecSOrig = reinterpret_cast<const uint4*>(cSOrig);
+    
+    #pragma unroll 4
+    for(int i = 0; i < 256; i++) {
+        uint4 v = vecSOrig[i];
+        SBOX_ACC(sShared, (i * 4) + 0) = v.x;
+        SBOX_ACC(sShared, (i * 4) + 1) = v.y;
+        SBOX_ACC(sShared, (i * 4) + 2) = v.z;
+        SBOX_ACC(sShared, (i * 4) + 3) = v.w;
     }
-    return num;
 }
 
 __device__ __forceinline__ void Encipher(uint32_t* __restrict__ block, const uint32_t* __restrict__ pSh, uint32_t* __restrict__ sShared) {
@@ -165,92 +170,107 @@ __device__ __forceinline__ void Encipher(uint32_t* __restrict__ block, const uin
     L ^= pSh[0];
 
     #pragma unroll
-    for (int i = 0; i < 16; i += 2) {
-        R ^= ( (SBOX_ACC(sShared, (L >> 24)       ))  + 
-               (SBOX_ACC(sShared, (L >> 16) & 0xFF | 0x100)) ^ 
-               (SBOX_ACC(sShared, (L >>  8) & 0xFF | 0x200)) ) + 
-               (SBOX_ACC(sShared, (L      ) & 0xFF | 0x300)) ^ pSh[i + 1];
+    for (int i = 1; i < 16; i += 2) {
+        R ^= ( (SBOX_ACC(sShared, __byte_perm(L, 0, 0x4443)))  + 
+               (SBOX_ACC(sShared, 256 + __byte_perm(L, 0, 0x4442))) ^ 
+               (SBOX_ACC(sShared, 512 + __byte_perm(L, 0, 0x4441))) ) + 
+               (SBOX_ACC(sShared, 768 + __byte_perm(L, 0, 0x4440))) ^ pSh[i];
 
-        L ^= ( (SBOX_ACC(sShared, (R >> 24)       ))  + 
-               (SBOX_ACC(sShared, (R >> 16) & 0xFF | 0x100)) ^ 
-               (SBOX_ACC(sShared, (R >>  8) & 0xFF | 0x200)) ) + 
-               (SBOX_ACC(sShared, (R      ) & 0xFF | 0x300)) ^ pSh[i + 2];
+        L ^= ( (SBOX_ACC(sShared, __byte_perm(R, 0, 0x4443)))  + 
+               (SBOX_ACC(sShared, 256 + __byte_perm(R, 0, 0x4442))) ^ 
+               (SBOX_ACC(sShared, 512 + __byte_perm(R, 0, 0x4441))) ) + 
+               (SBOX_ACC(sShared, 768 + __byte_perm(R, 0, 0x4440))) ^ pSh[i + 1];
     }
 
     block[0] = R ^ pSh[17];
     block[1] = L;
 }
 
-__device__ __forceinline__ void CryptRaw(uint8_t* __restrict__ buffer, const uint8_t* __restrict__ input, int inputLen, uint32_t* __restrict__ pLocal, uint32_t* __restrict__ sShared) {
+__device__ __forceinline__ void CryptRaw(uint8_t* __restrict__ buffer, const uint8_t* __restrict__ input, int inputLen, uint32_t* __restrict__ sShared) {
+    ResetSBox(sShared);
+
+    uint32_t pLocal[18];
     #pragma unroll
     for(int i = 0; i < 18; i++) {
         pLocal[i] = cPOrig[i];
     }
 
-    #pragma unroll 4
-    for(int i = 0; i < 1024; i++) {
-        SBOX_ACC(sShared, i) = cSOrig[i];
+    uint32_t pXor[18];
+    int offsetP = 0;
+    #pragma unroll
+    for (int i = 0; i < 18; i++) {
+        uint32_t num = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            num = (num << 8) | (uint32_t)(input[offsetP++]);
+            if (offsetP == inputLen) {
+                offsetP = 0;
+            }
+        }
+        pXor[i] = num;
+        pLocal[i] ^= num;
     }
 
-    int offsetP = 0;
-    int offsetS = 0;
     uint32_t block[2] = {0, 0};
 
-    for (int i = 0; i < 18; i++) {
-        pLocal[i] ^= StreamToWord(input, inputLen, offsetP);
-    }
-
+    uint32_t sIdx = 0;
     for (int i = 0; i < 18; i += 2) {
-        block[0] ^= StreamToWord(cSalt, 16, offsetS);
-        block[1] ^= StreamToWord(cSalt, 16, offsetS);
+        block[0] ^= cSalt32[sIdx];
+        block[1] ^= cSalt32[sIdx + 1];
         Encipher(block, pLocal, sShared);
         pLocal[i] = block[0];
-        pLocal[i+1] = block[1];
+        pLocal[i + 1] = block[1];
+        sIdx = (sIdx + 2) & 3;
     }
 
     for (int i = 0; i < 1024; i += 2) {
-        block[0] ^= StreamToWord(cSalt, 16, offsetS);
-        block[1] ^= StreamToWord(cSalt, 16, offsetS);
+        int sBase = (2 + i) & 3; 
+        block[0] ^= cSalt32[sBase];
+        block[1] ^= cSalt32[(sBase + 1) & 3];
         Encipher(block, pLocal, sShared);
         SBOX_ACC(sShared, i) = block[0];
-        SBOX_ACC(sShared, i+1) = block[1];
+        SBOX_ACC(sShared, i + 1) = block[1];
     }
 
     for (int k = 0; k < 16; k++) {
-        offsetP = 0;
         for (int i = 0; i < 18; i++) {
-            pLocal[i] ^= StreamToWord(input, inputLen, offsetP);
+            pLocal[i] ^= pXor[i];
         }
         
-        block[0] = 0; block[1] = 0;
+        block[0] = 0;
+        block[1] = 0;
         for (int i = 0; i < 18; i += 2) {
             Encipher(block, pLocal, sShared);
             pLocal[i] = block[0];
-            pLocal[i+1] = block[1];
+            pLocal[i + 1] = block[1];
         }
         
         for (int i = 0; i < 1024; i += 2) {
             Encipher(block, pLocal, sShared);
             SBOX_ACC(sShared, i) = block[0];
-            SBOX_ACC(sShared, i+1) = block[1];
+            SBOX_ACC(sShared, i + 1) = block[1];
         }
 
-        offsetS = 0;
-        for (int i = 0; i < 18; i++) {
-            pLocal[i] ^= StreamToWord(cSalt, 16, offsetS);
+        #pragma unroll
+        for (int i = 0; i < 18; i += 4) {
+            pLocal[i] ^= cSalt32[0];
+            if(i + 1 < 18) { pLocal[i + 1] ^= cSalt32[1]; }
+            if(i + 2 < 18) { pLocal[i + 2] ^= cSalt32[2]; }
+            if(i + 3 < 18) { pLocal[i + 3] ^= cSalt32[3]; }
         }
         
-        block[0] = 0; block[1] = 0;
+        block[0] = 0;
+        block[1] = 0;
         for (int i = 0; i < 18; i += 2) {
             Encipher(block, pLocal, sShared);
             pLocal[i] = block[0];
-            pLocal[i+1] = block[1];
+            pLocal[i + 1] = block[1];
         }
         
         for (int i = 0; i < 1024; i += 2) {
             Encipher(block, pLocal, sShared);
             SBOX_ACC(sShared, i) = block[0];
-            SBOX_ACC(sShared, i+1) = block[1];
+            SBOX_ACC(sShared, i + 1) = block[1];
         }
     }
 
@@ -266,44 +286,36 @@ __device__ __forceinline__ void CryptRaw(uint8_t* __restrict__ buffer, const uin
         Encipher(&cData[4], pLocal, sShared); 
     }
 
-    int idx = 0;
     #pragma unroll
-    for (int i = 0; i < 6; i++) {
-        buffer[idx++] = (uint8_t)((cData[i] >> 24) & 0xFF);
-        buffer[idx++] = (uint8_t)((cData[i] >> 16) & 0xFF);
-        buffer[idx++] = (uint8_t)((cData[i] >> 8)  & 0xFF);
-        buffer[idx++] = (uint8_t)(cData[i] & 0xFF);
+    for(int i = 0; i < 6; i++) {
+        ((uint32_t*)buffer)[i] = __byte_perm(cData[i], 0, 0x0123);
     }
 }
 
-__global__ void __launch_bounds__(threadsPerBlock, 1) CrackKernel(const char* __restrict__ wordBuffer, const int* __restrict__ wordOffsets, int wordCount, const uint8_t* __restrict__ targetHashes, int targetCount, int* resultFlag, int* resultIdx, int batchOffset) {
-    int idx = batchOffset + (blockIdx.x * blockDim.x + threadIdx.x);
-    if (idx >= wordCount) {
+__global__ void __launch_bounds__(threadsPerBlock, 1) CrackKernel(const char* wordBuffer, const int* wordOffsets, int wordCount, int* resultFlag, int* resultIdx, int batchOffset) {
+    const int idx = batchOffset + (blockIdx.x * blockDim.x + threadIdx.x);
+    if(idx >= wordCount) { // -1?
         return;
     }
 
     __shared__ uint32_t sLocalShared[1024 * threadsPerBlock];
     
-    uint32_t pLocal[18];
-    uint8_t finalHash[24];
-    
-    uint8_t pwdCache[maxCheckLength]; 
-    int len = 0;
+    __align__(4) uint8_t finalHash[24];
+    uint8_t pwdCache[maxCheckLength];
 
-    if (idx < wordCount) {
-        const int start = wordOffsets[idx];
-        len = wordOffsets[idx + 1] - start;
-        if (len > maxCheckLength) {
-            len = maxCheckLength;
-        }
-
-        const char* src = wordBuffer + start;
-        for(int i = 0; i < len; i++) {
-            pwdCache[i] = (uint8_t)src[i];
-        }
+    // TODO: Do on host...
+    // Also try to reduce local mem since it's still being used :/
+    // Having everything uint32_t seems to not be worth it from my testing (finalHash and pwdCache)
+    const int start = wordOffsets[idx];
+    int len = wordOffsets[idx + 1] - start;
+    if (len > maxCheckLength) {
+        len = maxCheckLength;
+    }
+    for(int i = 0; i < len; i++) {
+        pwdCache[i] = (uint8_t)wordBuffer[start + i];
     }
 
-    CryptRaw(finalHash, pwdCache, len, pLocal, sLocalShared);
+    CryptRaw(finalHash, pwdCache, len, sLocalShared);
 
     for (int i = 0; i < 1000; i++) {
         const int num = i % 24;
@@ -320,22 +332,22 @@ __global__ void __launch_bounds__(threadsPerBlock, 1) CrackKernel(const char* __
         inputPass2[i] = finalHash[i];
     }
 
-    CryptRaw(finalHash, inputPass2, 24, pLocal, sLocalShared);
+    CryptRaw(finalHash, inputPass2, 24, sLocalShared);
 
-    for (int t = 0; t < targetCount; t++) {
-        bool match = true;
-        const uint8_t* tgt = targetHashes + (t * 24);
-        
-        #pragma unroll
-        for (int i = 0; i < 24; i++) {
-            if (finalHash[i] != tgt[i]) { 
-                match = false; 
-                break; 
+    uint32_t* h32 = (uint32_t*)finalHash;
+    #pragma unroll
+    for (int targetIdx = 0; targetIdx < numTargets; targetIdx++) {
+        if (h32[0] == cTargets[targetIdx * 6]) {
+            bool match = true;
+            for(int k = 1; k < 6; k++) {
+                if(h32[k] != cTargets[targetIdx * 6 + k]) {
+                    match = false;
+                }
             }
-        }
-        if (match) {
-            atomicExch(resultFlag, 1);
-            atomicExch(&resultIdx[t], idx);
+            if (match) {
+                atomicExch(resultFlag, 1);
+                atomicExch(&resultIdx[targetIdx], idx);
+            }
         }
     }
 }
@@ -370,6 +382,8 @@ std::vector<uint8_t> DecodeBase64(const std::string& input) {
 
 struct Target { std::string b64; std::string name; };
 
+// TODO: Clean...
+// Certain things are pretty bad but "good enough"
 int main(int argc, char** argv) {
     if (argc < 2) {
         printf("Usage: %s <candidates_file> [device_id]\n", argv[0]);
@@ -382,141 +396,178 @@ int main(int argc, char** argv) {
     }
 
     CHECK_CUDA(cudaSetDevice(deviceId));
-    CHECK_CUDA(cudaMemcpyToSymbol(cSOrig, hSOrig, 1024 * sizeof(uint32_t)));
 
     std::cout << "Loading candidates...\n";
-    std::ifstream file(argv[1], std::ios::binary | std::ios::ate);
+    std::ifstream file(argv[1], std::ios::binary);
     if (!file.is_open()) {
         std::cerr << "Error: Could not open candidates file: " << argv[1] << "\n";
         return 1;
     }
-    std::streamsize size = file.tellg();
-    file.seekg(0, std::ios::beg);
 
-    std::vector<char> buffer(size);
-    if (!file.read(buffer.data(), size)) {
-        std::cerr << "Error: Could not read candidates file!\n";
-        return 1;
-    }
+    // Could constexpr
+    const std::array<Target, numTargets> targets = {{
+        {"KYvKIk2LK0oyNY86m+uPhKQ7QbzFmDsR", "hallowOnTheSurface"},
+        {"ALdQZ+bxQA4VdfjVfdhO/sm9q3sZD9dJ", "portalGunInChests"}
+    }};
 
-    std::vector<int> hWordOffsets;
-    hWordOffsets.push_back(0);
-    
-    std::vector<char> cleanBuffer;
-    cleanBuffer.reserve(size);
-    
-    for(size_t i = 0; i < buffer.size(); i++) {
-        // Ideally we dont do this...
-        char c = buffer[i];
-        if (isalnum(c)) {
-            cleanBuffer.push_back(tolower(c));
-        } else if (c == '\n') {
-            if (cleanBuffer.size() > hWordOffsets.back()) {
-                hWordOffsets.push_back(cleanBuffer.size());
+    std::vector<uint32_t> flatTargets;
+    flatTargets.reserve(numTargets * 6);
+    for (const auto& t : targets) {
+        std::vector<uint8_t> dec = DecodeBase64(t.b64);
+        if (dec.size() == 24) { // Would break anyways lol
+            uint32_t temp[6];
+            std::memcpy(temp, dec.data(), 24);
+            for(int i = 0; i < 6; i++) {
+                flatTargets.push_back(temp[i]);
             }
         }
     }
-    if (cleanBuffer.size() > hWordOffsets.back()) hWordOffsets.push_back(cleanBuffer.size());
-    
-    const int numWords = hWordOffsets.size() - 1;
-    
-    // Constant?
-    std::vector<Target> targets = {
-        {"KYvKIk2LK0oyNY86m+uPhKQ7QbzFmDsR", "hallowOnTheSurface"},
-        {"eyGmBQhQ9QnE7UsIib1QmnNRVBNmQtMi", "surfaceIsDesert"},
-        {"ALdQZ+bxQA4VdfjVfdhO/sm9q3sZD9dJ", "portalGunInChests"},
-        {"ypBuvKpqKay//OvhG2COriSpGT7f4YY3", "dualDungeons"}
-    };
+    CHECK_CUDA(cudaMemcpyToSymbol(cTargets, flatTargets.data(), flatTargets.size() * sizeof(uint32_t)));
 
-    const int numTargets = targets.size();
-    std::vector<uint8_t> flatTargets;
-    flatTargets.reserve(numTargets * 24);
-    for (const auto& t : targets) {
-        std::vector<uint8_t> dec = DecodeBase64(t.b64);
-        flatTargets.insert(flatTargets.end(), dec.begin(), dec.end());
-    }
+    const size_t maxOffsetsPerChunk = (processChunkSize / 2) + 1;
 
-    uint8_t* dTargets;
     char* dWordBuffer;
     int* dWordOffsets;
     int* dResultFlag;
     int* dResultIdx;
 
-    char* hWordBufferPinned = nullptr;
-    int* hWordOffsetsPinned = nullptr;
-
-    size_t candidateBufferSize = cleanBuffer.size();
-    size_t offsetBufferSize = hWordOffsets.size() * sizeof(int);
-
-    CHECK_CUDA(cudaHostAlloc((void**)&hWordBufferPinned, candidateBufferSize, cudaHostAllocPortable));
-    CHECK_CUDA(cudaHostAlloc((void**)&hWordOffsetsPinned, offsetBufferSize, cudaHostAllocPortable));
-
-    memcpy(hWordBufferPinned, cleanBuffer.data(), candidateBufferSize);
-    memcpy(hWordOffsetsPinned, hWordOffsets.data(), offsetBufferSize);
-
-    CHECK_CUDA(cudaMalloc(&dTargets, flatTargets.size()));
-    CHECK_CUDA(cudaMalloc(&dWordBuffer, cleanBuffer.size()));
-    CHECK_CUDA(cudaMalloc(&dWordOffsets, hWordOffsets.size() * sizeof(int)));
+    CHECK_CUDA(cudaMalloc(&dWordBuffer, processChunkSize));
+    CHECK_CUDA(cudaMalloc(&dWordOffsets, maxOffsetsPerChunk * sizeof(int))); // Fine?
     CHECK_CUDA(cudaMalloc(&dResultFlag, sizeof(int)));
     CHECK_CUDA(cudaMalloc(&dResultIdx, numTargets * sizeof(int)));
-
-    CHECK_CUDA(cudaMemcpy(dTargets, flatTargets.data(), flatTargets.size(), cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy(dWordBuffer, hWordBufferPinned, candidateBufferSize, cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy(dWordOffsets, hWordOffsetsPinned, offsetBufferSize, cudaMemcpyHostToDevice));
+    
     CHECK_CUDA(cudaMemset(dResultFlag, 0, sizeof(int)));
     CHECK_CUDA(cudaMemset(dResultIdx, -1, numTargets * sizeof(int)));
-    
+
     std::vector<int> hFoundIndices(numTargets, -1);
+    std::cout << "Processing in chunks of " << processChunkSize / (1024 * 1024) << " MB\n";
     std::cout << "Launching in batches of " << batchSize << "\n";
 
     const auto startTime = std::chrono::high_resolution_clock::now();
     long long totalProcessedWords = 0;
+    
+    std::vector<char> chunkBuffer;
+    chunkBuffer.reserve(processChunkSize);
+    std::string partialWord;
 
-    for (int offset = 0; offset < numWords; offset += batchSize) {
-        int currentBatchCount = std::min(batchSize, numWords - offset);
-        int blocks = (currentBatchCount + threadsPerBlock - 1) / threadsPerBlock;
-        
-        CrackKernel<<<blocks, threadsPerBlock>>>(
-            dWordBuffer, dWordOffsets, numWords, dTargets, numTargets, 
-            dResultFlag, dResultIdx, offset
-        );
-        
-        CHECK_CUDA(cudaDeviceSynchronize());
+    std::vector<int> hWordOffsets;
+    hWordOffsets.reserve(processChunkSize);
+    std::vector<char> cleanBuffer;
+    cleanBuffer.reserve(processChunkSize + maxCheckLength);
 
-        int hFlag;
-        CHECK_CUDA(cudaMemcpy(&hFlag, dResultFlag, sizeof(int), cudaMemcpyDeviceToHost));
+    // Optimize...
+    while (true) {
+        std::vector<char> rawChunk(processChunkSize);
+        file.read(rawChunk.data(), processChunkSize);
+        std::streamsize bytesRead = file.gcount();
         
-        if (hFlag) {
-            std::vector<int> dSnapshot(numTargets);
-            CHECK_CUDA(cudaMemcpy(dSnapshot.data(), dResultIdx, numTargets * sizeof(int), cudaMemcpyDeviceToHost));
+        if (bytesRead == 0) {
+            break;
+        }
+
+        cleanBuffer.clear();
+        hWordOffsets.clear();
+        hWordOffsets.push_back(0);
+        
+        int currentWordLen = 0; 
+        bool inWord = false;
+
+        // Fix, some leftover debugging stuff
+        for (char c : partialWord) {
+            unsigned char uc = (unsigned char)c;
+            if (isalnum(uc)) {
+                inWord = true;
+                if (currentWordLen < maxCheckLength && cleanBuffer.size() < processChunkSize + maxCheckLength) {
+                    cleanBuffer.push_back((char)tolower(uc));
+                    currentWordLen++;
+                }
+            }
+        }
+        partialWord.clear();
+        
+        for (size_t i = 0; i < bytesRead; i++) {
+            unsigned char c = (unsigned char)rawChunk[i];
             
-            for (int i = 0; i < numTargets; i++) {
-                if (dSnapshot[i] != -1 && hFoundIndices[i] == -1) {
-                    hFoundIndices[i] = dSnapshot[i];
-                    
-                    int idx = dSnapshot[i];
-                    int start = hWordOffsets[idx];
-                    int end = hWordOffsets[idx+1];
-                    std::string pwd;
-                    for(int k = start; k < end; k++) {
-                        pwd += cleanBuffer[k];
-                    }
-                    
-                    std::cout << "------------------------------------------------\n"
-                              << "[!!!SEED FOUND!!!] Target: " << targets[i].name << "\n"
-                              << "Seed: " << pwd << "\n" 
-                              << "------------------------------------------------\n";
+            if (isalnum(c)) {
+                inWord = true;
+                if (currentWordLen < maxCheckLength && cleanBuffer.size() < processChunkSize + maxCheckLength) {
+                    cleanBuffer.push_back((char)tolower(c));
+                    currentWordLen++;
+                }
+            }
+            else if (c == '\n' || c == '\r') {
+                if (inWord) {
+                    hWordOffsets.push_back(cleanBuffer.size());
+                    inWord = false;
+                    currentWordLen = 0;
                 }
             }
         }
         
-        totalProcessedWords = offset + currentBatchCount;
-        if (totalProcessedWords % 1000 == 0 || totalProcessedWords >= numWords) {
+        if (inWord) {
+            if (bytesRead == processChunkSize) {
+                int start = hWordOffsets.back();
+                partialWord.assign(cleanBuffer.begin() + start, cleanBuffer.end());
+                cleanBuffer.resize(start);
+            }
+            else {
+                hWordOffsets.push_back(cleanBuffer.size());
+            }
+        }
+
+        if (cleanBuffer.empty() || hWordOffsets.size() <= 1) {
+            continue; // No complete words
+        }
+
+        const int numWords = hWordOffsets.size() - 1;
+
+        CHECK_CUDA(cudaMemcpy(dWordBuffer, cleanBuffer.data(), cleanBuffer.size(), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dWordOffsets, hWordOffsets.data(), hWordOffsets.size() * sizeof(int), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemset(dResultFlag, 0, sizeof(int)));
+        CHECK_CUDA(cudaMemset(dResultIdx, -1, numTargets * sizeof(int)));
+
+        for (int offset = 0; offset < numWords; offset += batchSize) {
+            const int currentBatchCount = std::min(batchSize, numWords - offset);
+            const int blocks = (currentBatchCount + threadsPerBlock - 1) / threadsPerBlock;
+            
+            CrackKernel<<<blocks, threadsPerBlock>>>(
+                dWordBuffer, dWordOffsets, numWords, 
+                dResultFlag, dResultIdx, offset
+            );
+            
+            CHECK_CUDA(cudaDeviceSynchronize());
+
+            int hFlag;
+            CHECK_CUDA(cudaMemcpy(&hFlag, dResultFlag, sizeof(int), cudaMemcpyDeviceToHost));
+            
+            if (hFlag) {
+                std::vector<int> dSnapshot(numTargets);
+                CHECK_CUDA(cudaMemcpy(dSnapshot.data(), dResultIdx, numTargets * sizeof(int), cudaMemcpyDeviceToHost));
+                
+                for (int i = 0; i < numTargets; i++) {
+                    int idx = dSnapshot[i];
+                    if (idx >= 0 && idx < numWords && hFoundIndices[i] == -1) {
+                        hFoundIndices[i] = idx;
+                        
+                        const int start = hWordOffsets[idx];
+                        const int end = hWordOffsets[idx + 1];
+                        const std::string pwd(cleanBuffer.data() + start, end - start);
+                        
+                        std::cout << "------------------------------------------------\n"
+                                  << "[!!!SEED FOUND!!!] Target: " << targets[i].name << "\n"
+                                  << "Seed: " << pwd << "\n" 
+                                  << "------------------------------------------------\n";
+                    }
+                }
+            }
+            
+            // Cheap, just print always
+            totalProcessedWords += currentBatchCount;
             const auto currentTime = std::chrono::high_resolution_clock::now();
             const double elapsedSeconds = std::chrono::duration<double>(currentTime - startTime).count();
             if (elapsedSeconds > 0.1) {
                 const double hps = totalProcessedWords / elapsedSeconds;
-                printf("\rProgress: %.1f%% | Rate: %.2f K/s", (double)totalProcessedWords / numWords * 100.0, hps / 1000.0);
+                printf("\rProgress: %lld words | Rate: %.2f K/s", totalProcessedWords, hps / 1000.0);
                 fflush(stdout);
             }
         }
@@ -524,18 +575,17 @@ int main(int argc, char** argv) {
 
     const auto endTime = std::chrono::high_resolution_clock::now();
     const double totalSeconds = std::chrono::duration<double>(endTime - startTime).count();
-    const double averageHPS = (totalSeconds > 0) ? (double)numWords / totalSeconds : 0;
+    const double averageHPS = (totalSeconds > 0) ? (double)totalProcessedWords / totalSeconds : 0;
 
     std::cout << "\nScan Complete!\n";
+    printf("Total words processed: %lld\n", totalProcessedWords);
     printf("Average Rate: %.2f M/s\n", averageHPS / 1000000.0);
 
-    cudaFree(dTargets);
     cudaFree(dWordBuffer);
     cudaFree(dWordOffsets);
     cudaFree(dResultFlag);
     cudaFree(dResultIdx);
-    cudaFreeHost(hWordBufferPinned);
-    cudaFreeHost(hWordOffsetsPinned);
+    file.close();
 
     return 0;
 }
