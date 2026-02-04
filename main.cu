@@ -171,15 +171,15 @@ __device__ __forceinline__ void Encipher(uint32_t* __restrict__ block, const uin
 
     #pragma unroll
     for (int i = 1; i < 16; i += 2) {
-        R ^= ( (SBOX_ACC(sShared, __byte_perm(L, 0, 0x4443)))  + 
-               (SBOX_ACC(sShared, 256 + __byte_perm(L, 0, 0x4442))) ^ 
-               (SBOX_ACC(sShared, 512 + __byte_perm(L, 0, 0x4441))) ) + 
-               (SBOX_ACC(sShared, 768 + __byte_perm(L, 0, 0x4440))) ^ pSh[i];
+        R ^= ( (SBOX_ACC(sShared,         __byte_perm(L, 0, 0x4443)))  + 
+               (SBOX_ACC(sShared, 0x100 + __byte_perm(L, 0, 0x4442))) ^ 
+               (SBOX_ACC(sShared, 0x200 + __byte_perm(L, 0, 0x4441))) ) + 
+               (SBOX_ACC(sShared, 0x300 + __byte_perm(L, 0, 0x4440))) ^ pSh[i];
 
-        L ^= ( (SBOX_ACC(sShared, __byte_perm(R, 0, 0x4443)))  + 
-               (SBOX_ACC(sShared, 256 + __byte_perm(R, 0, 0x4442))) ^ 
-               (SBOX_ACC(sShared, 512 + __byte_perm(R, 0, 0x4441))) ) + 
-               (SBOX_ACC(sShared, 768 + __byte_perm(R, 0, 0x4440))) ^ pSh[i + 1];
+        L ^= ( (SBOX_ACC(sShared,         __byte_perm(R, 0, 0x4443)))  + 
+               (SBOX_ACC(sShared, 0x100 + __byte_perm(R, 0, 0x4442))) ^ 
+               (SBOX_ACC(sShared, 0x200 + __byte_perm(R, 0, 0x4441))) ) + 
+               (SBOX_ACC(sShared, 0x300 + __byte_perm(R, 0, 0x4440))) ^ pSh[i + 1];
     }
 
     block[0] = R ^ pSh[17];
