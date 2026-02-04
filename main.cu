@@ -190,11 +190,6 @@ __device__ __forceinline__ void CryptRaw(uint8_t* __restrict__ buffer, const uin
     ResetSBox(sShared);
 
     uint32_t pLocal[18];
-    #pragma unroll
-    for(int i = 0; i < 18; i++) {
-        pLocal[i] = cPOrig[i];
-    }
-
     uint32_t pXor[18];
     int offsetP = 0;
     #pragma unroll
@@ -208,7 +203,7 @@ __device__ __forceinline__ void CryptRaw(uint8_t* __restrict__ buffer, const uin
             }
         }
         pXor[i] = num;
-        pLocal[i] ^= num;
+        pLocal[i] = cPOrig[i] ^ num;
     }
 
     uint32_t block[2] = {0, 0};
